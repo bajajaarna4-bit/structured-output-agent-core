@@ -1,0 +1,23 @@
+# Unrelated workspace artifacts
+apps/
+packages/
+plugins/
+SelfLearner/
+docs/
+docker-compose.yml
+nexus_data.sqlite
+
+# Python & dev caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+.env
+*.db
+*.sqlite
+*.jsonl
+logs/
+tests/
