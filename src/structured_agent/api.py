@@ -3,15 +3,20 @@
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 import structured_agent.schemas.examples  # noqa: F401 - registers built-in schemas
 from structured_agent.core.agent import StructuredAgent
+from structured_agent.core.config import get_settings
+from structured_agent.evals.dataset import _base_invoice, _base_research, _base_ticket
+from structured_agent.llm.mock_adapter import MockLLM
 from structured_agent.logging.context import get_correlation_id
+from structured_agent.logging.store import SQLAlchemyValidationFailureStore
 from structured_agent.retry.exceptions import StructuredOutputError
 from structured_agent.schemas.base import BaseSchema
 from structured_agent.schemas.registry import SchemaNotFoundError
+from structured_agent.ui import STUDIO_HTML
 
 
 class RunRequest(BaseModel):
@@ -24,6 +29,10 @@ class RunRequest(BaseModel):
     )
     model: str | None = Field(default=None, description="Optional model override")
     request_id: str | None = Field(default=None, description="Optional correlation ID")
+    demo_mode: bool = Field(
+        default=False,
+        description="Run with a scripted MockLLM demonstrating self-healing validation",
+    )
 
 
 class RunSuccessResponse(BaseSchema):
@@ -76,19 +85,47 @@ def create_app(agent: StructuredAgent | None = None) -> FastAPI:
     )
     application.state.agent = agent
 
-    @application.get("/")
-    async def root() -> dict[str, Any]:
-        """Root service metadata endpoint."""
+    @application.get("/", response_class=HTMLResponse)
+    async def root() -> HTMLResponse:
+        """Serve the interactive Structured Output Agent Studio Web UI."""
+        return HTMLResponse(content=STUDIO_HTML)
+
+    @application.get("/api/info")
+    async def api_info() -> dict[str, Any]:
+        """Service metadata JSON endpoint."""
         return {
             "service": "Structured Output Agent API",
             "version": "0.1.0",
             "status": "ok",
             "endpoints": {
+                "ui": "/",
                 "health": "/health",
                 "run": "/run",
+                "failures": "/failures",
                 "docs": "/docs",
             },
         }
+
+    @application.get("/failures")
+    async def get_failures(request: Request) -> dict[str, Any]:
+        """Return validation failure and retry recovery analytics."""
+        injected_agent: StructuredAgent | None = getattr(request.app.state, "agent", None)
+        store = (
+            injected_agent.store
+            if injected_agent
+            else SQLAlchemyValidationFailureStore(db_url=get_settings().db_url)
+        )
+        await store.initialize()
+        try:
+            return {
+                "retry_success_rate": await store.get_retry_success_rate(),
+                "per_model_failures": await store.get_per_model_failure_rates(),
+                "top_failing_fields": await store.get_top_failing_fields(limit=5),
+                "top_error_types": await store.get_top_error_types(limit=5),
+            }
+        finally:
+            if injected_agent is None:
+                await store.close()
 
     @application.get("/health")
     async def health() -> dict[str, str]:
@@ -98,8 +135,28 @@ def create_app(agent: StructuredAgent | None = None) -> FastAPI:
     @application.post("/run", response_model=RunSuccessResponse)
     async def run_agent(payload: RunRequest, request: Request) -> JSONResponse:
         """Execute the Structured Output Agent and return validated output or attempt history."""
+        import json
+
         injected_agent: StructuredAgent | None = getattr(request.app.state, "agent", None)
-        active_agent = injected_agent or StructuredAgent()
+        if injected_agent is not None:
+            active_agent = injected_agent
+        elif payload.demo_mode:
+            demo_payload_map = {
+                "invoice@v2": _base_invoice(),
+                "ticket@v1": _base_ticket(),
+                "research@v1": _base_research(),
+            }
+            valid_dict = demo_payload_map.get(payload.schema_id, _base_invoice())
+            demo_llm = MockLLM(
+                responses=[
+                    '{"invalid_demo_field": "triggers_self_healing_retry"}',
+                    json.dumps(valid_dict),
+                ],
+                default_model="mock-demo-v1",
+            )
+            active_agent = StructuredAgent(client=demo_llm)
+        else:
+            active_agent = StructuredAgent()
         req_id = payload.request_id or get_correlation_id()
 
         try:
